@@ -15,8 +15,9 @@ Sources (each is skipped silently when its credentials are not on this Mac):
   claude  - Claude Code's built-in /usage command in a PTY, using its existing login.
             Account-wide 5h session, weekly all-models, weekly per-model.
   gemini  - Antigravity quota summary (5h + weekly per model group, shared by the `agy`
-            CLI and the IDE): `agy -p /usage --output-format json`, cached briefly. A running
-            language server on localhost is tried first when a CSRF token is provided.
+            CLI and the IDE): queries a running Antigravity language server on localhost
+            first, falling back to `agy -p /usage --output-format json` (cached 30 min)
+            only when no language server is running.
   codex   - OpenAI Codex CLI rate limits (ChatGPT login) from ~/.codex/auth.json, via the
             endpoint CodexBar uses.
   grok    - Grok Build subscription limits, the same numbers /usage shows in the CLI.
@@ -70,7 +71,10 @@ LAST_OK_FILE = STATE_DIR / "last_ok.json"
 CLAUDE_RETRY_FILE = STATE_DIR / "claude_retry.json"
 ANTIGRAVITY_CACHE = STATE_DIR / "antigravity_cache.json"
 ANTIGRAVITY_CACHE_TTL = (
-    120  # a manual "Obnoviť" right after the timer should not spawn agy again
+    30 * 60  # cache agy CLI output to avoid repeated keychain auth and token refreshes
+)
+ANTIGRAVITY_AUTH_COOLDOWN = (
+    6 * 3600  # pause agy spawns after OAuth/auth failure until a local server succeeds
 )
 ANTIGRAVITY_TIMEOUT = 40  # agy -p /usage takes 4-6 s warm, ~15 s cold
 CLAUDE_CONFIG = Path.home() / ".claude.json"
@@ -734,9 +738,10 @@ def claude_plan() -> str | None:
 
 # --- Gemini / Antigravity ----------------------------------------------------
 # Same data the Antigravity IDE shows: per model-group 5h + weekly windows.
-# 1. A running agy / Antigravity language server on localhost, if ANTIGRAVITY_CSRF_TOKEN
-#    is set (agy 1.2+ rejects RPCs without the x-codeium-csrf-token header). Off by default.
-# 2. `agy -p /usage --output-format json` (agy 1.1.11+). Authoritative, 4-15 s.
+# 1. A running Antigravity language server on localhost (port + CSRF token discovered
+#    from the running process). Avoids spawning agy and racing the app for Keychain.
+# 2. `agy -p /usage --output-format json`, only when no language server is running,
+#    cached for 30 minutes and paused if agy falls back to interactive OAuth/login.
 # The Cloud Code endpoint (cloudcode-pa.googleapis.com retrieveUserQuotaSummary) is NOT
 # used any more: it answers with remainingFraction 1 for every bucket, i.e. a fake 0 %.
 
@@ -749,46 +754,138 @@ ANTIGRAVITY_GROUPS = {
     "Claude and GPT models": "Other models",
 }
 ANTIGRAVITY_WINDOWS = {"5h": "5 h", "weekly": "týždeň"}
+_ANTIGRAVITY_AUTH_MARKERS = (
+    "interactive oauth",
+    "silent auth failed",
+    "keyringauth",
+    "not logged into antigravity",
+    "not logged in",
+    "not authenticated",
+    "unauthenticated",
+    "accounts.google.com",
+    "oauth",
+    "sign in",
+    "please login",
+    "please log in",
+    "auth failed",
+    "authentication failed",
+)
 
 
-def antigravity_local_ports() -> list[int]:
+def _antigravity_auth_error(text: str) -> bool:
+    lower = text.lower()
+    return any(marker in lower for marker in _ANTIGRAVITY_AUTH_MARKERS)
+
+
+def _antigravity_record_auth_failure(now: float) -> None:
+    try:
+        write_private(ANTIGRAVITY_CACHE, {"timestamp": now, "auth_failed": True})
+    except OSError:
+        pass
+
+
+def antigravity_local_servers() -> list[tuple[int, str]]:
+    """Discover running Antigravity language server PIDs and their local RPC CSRF tokens."""
+    ps = find_binary("ps") or "/bin/ps"
+    try:
+        r = _run_cli([ps, "-axo", "pid,command"], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    servers: list[tuple[int, str]] = []
+    for line in r.stdout.splitlines():
+        match = re.match(r"^\s*(\d+)\s+(.*)$", line)
+        if not match:
+            continue
+        cmd = match.group(2)
+        lower = cmd.lower()
+        if "language_server" not in lower or (
+            "antigravity" not in lower and "agy" not in lower
+        ):
+            continue
+        csrf = re.search(r"--csrf_token(?:=|\s+)(\S+)", cmd)
+        if csrf:
+            servers.append((int(match.group(1)), csrf.group(1)))
+    return servers
+
+
+def antigravity_local_ports(pids: list[int]) -> dict[int, list[int]]:
+    if not pids:
+        return {}
     lsof = find_binary("lsof")
     if not lsof:
-        return []
-    r = _run_cli([lsof, "-nP", "-iTCP", "-sTCP:LISTEN", "-Fcn"], timeout=10)
-    ports, cmd = [], ""
+        return {}
+    try:
+        r = _run_cli(
+            [
+                lsof,
+                "-nP",
+                "-iTCP",
+                "-sTCP:LISTEN",
+                "-a",
+                "-p",
+                ",".join(str(pid) for pid in pids),
+                "-Fpn",
+            ],
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    by_pid: dict[int, set[int]] = {}
+    current_pid: int | None = None
     for line in r.stdout.splitlines():
-        if line.startswith("c"):
-            cmd = line[1:].lower()
-        elif line.startswith("n127.0.0.1:") and (
-            "agy" in cmd or "language_server" in cmd or "antigravity" in cmd
+        if line.startswith("p") and line[1:].isdigit():
+            current_pid = int(line[1:])
+        elif current_pid is not None and line.startswith(
+            ("n127.0.0.1:", "n[::1]:", "n*:")
         ):
-            ports.append(int(line.rsplit(":", 1)[1]))
-    return sorted(set(ports))
+            port_text = line.rsplit(":", 1)[1]
+            if port_text.isdigit():
+                by_pid.setdefault(current_pid, set()).add(int(port_text))
+    return {pid: sorted(ports) for pid, ports in by_pid.items()}
 
 
 def antigravity_local_summary() -> dict | None:
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    if not csrf:
+    servers = antigravity_local_servers()
+    if not servers:
         return None
-    headers = {"Content-Type": "application/json", "x-codeium-csrf-token": csrf}
-    for port in antigravity_local_ports():
-        for scheme in ("http", "https"):
-            try:
-                req = urllib.request.Request(
-                    f"{scheme}://127.0.0.1:{port}{ANTIGRAVITY_RPC}",
-                    data=b"{}",
-                    headers=headers,
-                )
-                with urllib.request.urlopen(
-                    req, timeout=2, context=ssl._create_unverified_context()
-                ) as r:
-                    data = json.load(r)
-            except (OSError, http.client.HTTPException, ValueError):
-                continue  # not this port/scheme; the CLI path below is authoritative anyway
-            if isinstance(data, dict) and "response" in data:
-                return data["response"]
-    return None
+    ports_by_pid = antigravity_local_ports([pid for pid, _ in servers])
+    for pid, csrf in servers:
+        headers = {"Content-Type": "application/json", "x-codeium-csrf-token": csrf}
+        for port in ports_by_pid.get(pid, []):
+            for scheme in ("https", "http"):
+                try:
+                    req = urllib.request.Request(
+                        f"{scheme}://127.0.0.1:{port}{ANTIGRAVITY_RPC}",
+                        data=b"{}",
+                        headers=headers,
+                    )
+                    with urllib.request.urlopen(
+                        req, timeout=2, context=ssl._create_unverified_context()
+                    ) as r:
+                        data = json.load(r)
+                except (OSError, http.client.HTTPException, ValueError):
+                    continue
+                response = data.get("response") if isinstance(data, dict) else None
+                if not isinstance(response, dict):
+                    continue
+                try:
+                    antigravity_buckets(response)
+                except ValueError:
+                    continue
+                try:
+                    # Also clears any previous auth_failed cooldown now that the app is healthy.
+                    write_private(
+                        ANTIGRAVITY_CACHE,
+                        {
+                            "timestamp": datetime.now(timezone.utc).timestamp(),
+                            "data": response,
+                        },
+                    )
+                except OSError:
+                    pass
+                return response
+    # Never spawn agy while a language server is running; it would race the app for Keychain.
+    raise RuntimeError("Antigravity language server neodpovedal")
 
 
 def antigravity_cli_summary() -> dict:
@@ -799,12 +896,11 @@ def antigravity_cli_summary() -> dict:
         except (OSError, ValueError):
             cached = None  # an unreadable cache only means asking agy again
         stamp = cached.get("timestamp") if isinstance(cached, dict) else None
-        if (
-            isinstance(stamp, (int, float))
-            and now - stamp < ANTIGRAVITY_CACHE_TTL
-            and "data" in cached
-        ):
-            return cached["data"]
+        if isinstance(stamp, (int, float)):
+            if cached.get("auth_failed") and now - stamp < ANTIGRAVITY_AUTH_COOLDOWN:
+                raise LoginRequired("Antigravity needs login")
+            if now - stamp < ANTIGRAVITY_CACHE_TTL and "data" in cached:
+                return cached["data"]
     agy = find_binary("agy")
     if not agy:
         raise RuntimeError("agy nie je nainštalované")
@@ -819,16 +915,39 @@ def antigravity_cli_summary() -> dict:
             [agy, "-p", "/usage", "--output-format", "json"],
             timeout=ANTIGRAVITY_TIMEOUT,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        combined = f"{_decode_output(exc.stdout)}\n{_decode_output(exc.stderr)}"
+        if _antigravity_auth_error(combined):
+            _antigravity_record_auth_failure(now)
+            raise LoginRequired("Antigravity needs login")
         raise RuntimeError(f"agy neodpovedalo do {ANTIGRAVITY_TIMEOUT} s")
+    combined = f"{r.stderr or ''}\n{r.stdout or ''}"
     if r.returncode != 0:
+        if _antigravity_auth_error(combined):
+            _antigravity_record_auth_failure(now)
+            raise LoginRequired("Antigravity needs login")
         raise RuntimeError(
             f"agy skončilo s kódom {r.returncode}: {(r.stderr or r.stdout).strip()[:60]}"
         )
-    summary = json.loads(r.stdout).get("command", {}).get("data")
-    antigravity_buckets(
-        summary
-    )  # validate before caching, so a broken shape is never served from cache
+    try:
+        payload = json.loads(r.stdout)
+    except ValueError:
+        if _antigravity_auth_error(combined):
+            _antigravity_record_auth_failure(now)
+            raise LoginRequired("Antigravity needs login")
+        raise
+    summary = (
+        payload.get("command", {}).get("data") if isinstance(payload, dict) else None
+    )
+    try:
+        antigravity_buckets(
+            summary
+        )  # validate before caching, so a broken shape is never served from cache
+    except ValueError:
+        if _antigravity_auth_error(combined):
+            _antigravity_record_auth_failure(now)
+            raise LoginRequired("Antigravity needs login")
+        raise
     try:
         write_private(
             ANTIGRAVITY_CACHE,
