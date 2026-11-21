@@ -1,7 +1,7 @@
 // Zero-dependency macOS menubar app. Runs usage.py every 5 minutes and renders its JSON:
 // menubar = vendor mark + current window per vendor (5 h, or Grok's weekly limit),
 // menu = where to switch next + progress bar per gauge.
-// Build: swiftc -O -o UsageBar UsageBar.swift   (see install.sh)
+// Build: swiftc -O -o UsageBar UsageBar.swift   (install.sh wraps it in /Applications/UsageBar.app)
 import Cocoa
 
 struct Gauge: Decodable {
@@ -12,11 +12,14 @@ struct Gauge: Decodable {
 }
 struct Payload: Decodable { let gauges: [Gauge]; let errors: [String]; let plans: [String: String]? }
 
+// The installed app carries usage.py and icons/ in Contents/Resources; a bare binary finds them beside itself.
 let scriptPath = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1]
-    : URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("usage.py").path
+    : Bundle.main.url(forResource: "usage", withExtension: "py")?.path
+        ?? URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("usage.py").path
 let headline = ["claude:session", "antigravity:gemini-5h", "codex:primary_window", "grok:weekly"]  // menubar = the current window per vendor
 let refreshSeconds: TimeInterval = 300
+let collectorTimeout: TimeInterval = 120  // a hung usage.py must not block every later refresh
 let groupTitles = ["claude": "CLAUDE", "gemini": "GEMINI (Antigravity)", "codex": "CODEX", "grok": "GROK"]
 
 func color(_ p: Int) -> NSColor {
@@ -270,6 +273,19 @@ final class BarRow: NSView {
     required init?(coder: NSCoder) { nil }
 }
 
+// Drains a pipe on its own thread, so a full stdout or stderr pipe never stalls the collector.
+final class PipeReader {
+    private var data = Data()
+    private let done = DispatchSemaphore(value: 0)
+    init(_ pipe: Pipe) {
+        DispatchQueue.global().async {
+            self.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            self.done.signal()
+        }
+    }
+    func result() -> Data { done.wait(); return data }
+}
+
 final class App: NSObject, NSApplicationDelegate {
     var item: NSStatusItem!
     let menu = NSMenu()
@@ -292,10 +308,18 @@ final class App: NSObject, NSApplicationDelegate {
         DispatchQueue.global().async {
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/python3"); p.arguments = [scriptPath]
             let out = Pipe(), err = Pipe(); p.standardOutput = out; p.standardError = err
+            let exited = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in exited.signal() }
             do { try p.run() } catch { DispatchQueue.main.async { self.refreshing = false; self.render(nil, ["\(error)"]) }; return }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            let stderr = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            p.waitUntilExit()
+            let outReader = PipeReader(out), errReader = PipeReader(err)
+            if exited.wait(timeout: .now() + collectorTimeout) == .timedOut {
+                p.terminate()
+                if exited.wait(timeout: .now() + 5) == .timedOut { kill(p.processIdentifier, SIGKILL) }
+                DispatchQueue.main.async { self.refreshing = false; self.render(nil, ["usage.py neodpovedal do \(Int(collectorTimeout)) s"]) }
+                return
+            }
+            let data = outReader.result()
+            let stderr = String(data: errReader.result(), encoding: .utf8) ?? ""
             var payload: Payload?, errors: [String] = []
             let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
             do { payload = try decoder.decode(Payload.self, from: data) } catch { errors.append("JSON: \(String(describing: error).prefix(120))") }
