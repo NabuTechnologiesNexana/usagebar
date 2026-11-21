@@ -221,7 +221,7 @@ class ClaudeUsageTests(unittest.TestCase):
 
 
 class AntigravityUsageTests(unittest.TestCase):
-    def test_new_quota_group_keeps_its_name_and_only_reported_window(self):
+    def test_argon_group_gets_short_name_and_only_reported_window(self):
         summary = {
             "groups": [
                 {
@@ -247,11 +247,11 @@ class AntigravityUsageTests(unittest.TestCase):
             gauges = usage.gemini_gauges()
         self.assertEqual(len(gauges), 2)
         self.assertEqual(gauges[0]["label"], "Gemini · 5 h")
-        self.assertEqual(gauges[1]["label"], "Gemini 4 Argon · týždeň")
+        self.assertEqual(gauges[1]["label"], "Argon · týždeň")
         report = usage.format_report(
             usage.source_views(gauges, [], ["gemini"]), one=True
         )
-        self.assertIn("Gemini 4 Argon week", report)
+        self.assertIn("Argon week", report)
         self.assertEqual(gauges[1]["id"], "antigravity:gemini-argon-wtu-weekly")
         self.assertEqual(gauges[1]["percent"], 6)
         self.assertEqual(gauges[1]["reset"], "2026-10-26T16:50:15Z")
