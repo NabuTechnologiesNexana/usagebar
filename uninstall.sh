@@ -4,6 +4,7 @@ LABEL="com.usagebar.app"
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
 pkill -x UsageBar 2>/dev/null || true
+rm -rf /Applications/UsageBar.app
 remove_cli_link() {
   dest="$1"
   case "$(readlink "$dest" 2>/dev/null || true)" in
@@ -18,4 +19,4 @@ remove_cli_link() {
 }
 remove_cli_link "$HOME/.local/bin/usagebar"
 remove_cli_link "/usr/local/bin/usagebar"
-echo "UsageBar removed (state in ~/Library/Application Support/UsageBar left in place)"
+echo "UsageBar removed (signing certificate \"UsageBar Local Signing\" stays in the login keychain; state in ~/Library/Application Support/UsageBar left in place)"
