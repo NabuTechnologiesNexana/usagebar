@@ -31,10 +31,14 @@ Requires Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
 git clone <this repo> ~/usagebar
-~/usagebar/install.sh        # builds, registers a launchd agent, starts it
+~/usagebar/install.sh        # builds /Applications/UsageBar.app, starts it at login
 ```
 
 Update: `git pull && ./install.sh`. Remove: `./uninstall.sh`.
+
+The app is `/Applications/UsageBar.app`. If you quit it, start it again from Spotlight, Launchpad or Finder. It also starts at login.
+
+The first run creates a self-signed certificate, `UsageBar Local Signing`, in your login keychain and asks for your login password to trust it. Every later build is signed with the same certificate, so macOS does not ask for permissions again after an update.
 
 `./install.sh` also links `usagebar` into `/usr/local/bin`, which is already on the default macOS `PATH`. That directory is owned by root, so the installer asks for an admin password. It also links `~/.local/bin/usagebar` for shells that already search there.
 
