@@ -24,8 +24,8 @@ Sources (each is skipped silently when its credentials are not on this Mac):
             sent only to cli-chat-proxy.grok.com. Weekly credit window, and the monthly
             allowance when the account has one.
 
-When a source fails, its last good gauges are re-emitted with "stale": true (plus the error),
-so the bar keeps showing real numbers instead of dropping the section or inventing 0 %.
+When a source fails transiently, unexpired last-good gauges are re-emitted with "stale": true
+(plus the error); expired windows and login-required failures show only the error.
 Sends one macOS notification per limit per reset window when it crosses NOTIFY_AT.
 Runs on the system /usr/bin/python3 (3.9) - keep it stdlib-only and 3.9-compatible.
 """
@@ -73,9 +73,13 @@ ANTIGRAVITY_CACHE_TTL = (
     120  # a manual "Obnoviť" right after the timer should not spawn agy again
 )
 ANTIGRAVITY_TIMEOUT = 40  # agy -p /usage takes 4-6 s warm, ~15 s cold
+CLAUDE_CONFIG = Path.home() / ".claude.json"
 CODEX_AUTH = Path.home() / ".codex/auth.json"
 GROK_AUTH = Path.home() / ".grok/auth.json"
 GROK_VERSION = Path.home() / ".grok/version.json"
+STALE_FALLBACK_MAX_AGE = (
+    6 * 3600
+)  # cap stale gauges without a reset timestamp so they cannot live forever
 log = logging.getLogger("usagebar")
 GROK_PROXY = os.environ.get(
     "GROK_CLI_CHAT_PROXY_BASE_URL", "https://cli-chat-proxy.grok.com/v1"
@@ -132,6 +136,10 @@ def write_private(path: Path, payload: dict) -> None:
     ) as f:
         json.dump(payload, f)
     os.replace(tmp, path)
+
+
+class LoginRequired(RuntimeError):
+    """Raised when a source needs interactive re-login; old gauges must not be re-emitted."""
 
 
 def now_iso() -> str:
@@ -266,7 +274,7 @@ def claude_parse(raw: str) -> list[dict]:
             "authentication_error",
         )
     ):
-        raise RuntimeError("Claude CLI needs login; open Claude and run /login")
+        raise LoginRequired("Claude CLI needs login; open Claude and run /login")
     labels = list(
         re.finditer(r"Current\s*(session|week)(?:\s*\(([^)]+)\))?", text, re.IGNORECASE)
     )
@@ -497,10 +505,10 @@ def claude_capture(binary: str, timeout: float = 25) -> str:
                         "selectloginmethod",
                         "let'sgetyousignedin",
                         "pastethecode",
-                                    "notloggedin",
+                        "notloggedin",
                     )
                 ):
-                    raise RuntimeError(
+                    raise LoginRequired(
                         "Claude CLI needs interactive login; open Claude and sign in"
                     )
                 trust_key = claude_trust_key(screen)
@@ -629,7 +637,6 @@ def claude_gauges() -> list[dict]:
                 write_private(
                     CLAUDE_RETRY_FILE,
                     {
-                        **claude_state(),
                         "source": "cli",
                         "retry_at": claude_retry_at(None).isoformat(timespec="seconds"),
                     },
@@ -637,21 +644,42 @@ def claude_gauges() -> list[dict]:
             except OSError:
                 pass
         raise
-    plan = re.search(
-        r"Claude\s+(Ultra|Max|Pro|Team|Enterprise)\b", claude_text(text), re.IGNORECASE
-    )
     try:
-        write_private(
-            CLAUDE_RETRY_FILE,
-            {"source": "cli", "plan": plan[1].capitalize() if plan else None},
-        )
+        CLAUDE_RETRY_FILE.unlink()
+    except FileNotFoundError:
+        pass
     except OSError:
         pass
     return gauges
 
 
 def claude_plan() -> str | None:
-    return claude_state().get("plan")
+    """Subscription label from ~/.claude.json oauthAccount metadata (no secrets)."""
+    if not CLAUDE_CONFIG.exists():
+        return None
+    data = json.loads(CLAUDE_CONFIG.read_text())
+    account = data.get("oauthAccount") if isinstance(data, dict) else None
+    if not isinstance(account, dict):
+        return None
+    org_type = account.get("organizationType")
+    tier = account.get("organizationRateLimitTier") or account.get("userRateLimitTier")
+    raw = (
+        org_type
+        if isinstance(org_type, str) and org_type.strip()
+        else (tier if isinstance(tier, str) and tier.strip() else "")
+    )
+    if not raw:
+        return None
+    tier_text = tier if isinstance(tier, str) else raw
+    mult = re.search(r"(?:^|_)(\d+)x(?:$|_)", tier_text, re.IGNORECASE)
+    base = re.sub(r"^(?:default_)?(?:claude_)?", "", raw.strip(), flags=re.IGNORECASE)
+    base = re.sub(r"(?:^|_)\d+x(?:$|_)", "_", base, flags=re.IGNORECASE).strip("_")
+    if not base:
+        return None
+    label = " ".join(part.capitalize() for part in base.split("_") if part)
+    if mult:
+        return f"{label} {mult.group(1)}×"
+    return label
 
 
 # --- Gemini / Antigravity ----------------------------------------------------
@@ -859,8 +887,13 @@ def codex_gauges() -> list[dict]:
     req = urllib.request.Request(
         "https://chatgpt.com/backend-api/wham/usage", headers=headers
     )
-    with urllib.request.urlopen(req, timeout=20) as r:
-        data = json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise LoginRequired(f"Codex needs login (HTTP {e.code})")
+        raise
     rate = data.get("rate_limit")
     if not isinstance(rate, dict):
         raise TypeError("odpoveď bez rate_limit (zmenilo sa API?)")
@@ -1037,7 +1070,7 @@ def grok_access_token(force: bool = False) -> str | None:
         # skew 0: a just-refreshed token only has to be unexpired. A 401 on a token
         # that is still in date falls through and surfaces on the retry.
         if entry is None or not grok_token_fresh(entry, skew_s=0):
-            raise RuntimeError("prihlásenie Grok vypršalo, spusti grok login")
+            raise LoginRequired("prihlásenie Grok vypršalo, spusti grok login")
     key = entry.get("key")
     if not isinstance(key, str) or not key:
         return None
@@ -1234,7 +1267,7 @@ def grok_gauges() -> list[dict]:
     except GrokAuthExpired:
         token = grok_access_token(force=True)
         if not token:
-            raise RuntimeError("prihlásenie Grok vypršalo, spusti grok login")
+            raise LoginRequired("prihlásenie Grok vypršalo, spusti grok login")
         weekly, monthly = pair(token)
     return [gauge(*row, "grok") for row in grok_windows(weekly, monthly)]
 
@@ -1339,14 +1372,33 @@ def _sample_age(gauges: list[dict]) -> float | None:
     return max(ages) if ages else None
 
 
-def _fetch_one(name: str) -> tuple[str, list[dict] | None, str | None]:
+def _gauge_active(g: dict, now: datetime) -> bool:
+    """Whether a cached gauge still belongs to its current limit window."""
+    reset = g.get("reset")
+    if reset:
+        try:
+            return parse_iso(reset) > now
+        except (ValueError, TypeError):
+            return False
+    fetched = g.get("fetched_at")
+    if not isinstance(fetched, str) or not fetched:
+        return False
     try:
-        return name, SOURCE_FUNCS[name](), None
+        return (now - parse_iso(fetched)).total_seconds() <= STALE_FALLBACK_MAX_AGE
+    except (ValueError, TypeError):
+        return False
+
+
+def _fetch_one(name: str) -> tuple[str, list[dict] | None, str | None, bool]:
+    try:
+        return name, SOURCE_FUNCS[name](), None, False
+    except LoginRequired as exc:
+        return name, None, _source_error(exc), True
     except SOURCE_ERRORS as exc:
-        return name, None, _source_error(exc)
+        return name, None, _source_error(exc), False
     except Exception as exc:
         log.exception("source %s failed unexpectedly", name)
-        return name, None, _source_error(exc)
+        return name, None, _source_error(exc), False
 
 
 def _fetch(
@@ -1357,14 +1409,27 @@ def _fetch(
             results = list(pool.map(_fetch_one, names))
     else:
         results = [_fetch_one(name) for name in names]
-    by_name = {name: (fresh, err) for name, fresh, err in results}
+    by_name = {name: (fresh, err, auth) for name, fresh, err, auth in results}
+    now = datetime.now(timezone.utc)
     gauges: list[dict] = []
     errors: list[str] = []
     for name in names:
-        fresh, err = by_name[name]
+        fresh, err, auth_error = by_name[name]
         if err is not None:
             errors.append(f"{name}: {err}")
-            gauges += [{**g, "stale": True} for g in last_ok.get(name, [])]
+            if auth_error:
+                last_ok.pop(name, None)
+            else:
+                active = [
+                    g
+                    for g in last_ok.get(name, [])
+                    if isinstance(g, dict) and _gauge_active(g, now)
+                ]
+                if active:
+                    last_ok[name] = active
+                    gauges += [{**g, "stale": True} for g in active]
+                else:
+                    last_ok.pop(name, None)
             continue
         fresh = fresh or []
         if fresh:

@@ -1,5 +1,6 @@
 """Offline quota checks. No real Claude process, credentials, or network is allowed."""
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -32,6 +33,7 @@ class ClaudeUsageTests(unittest.TestCase):
             "STATE_DIR": root,
             "LAST_OK_FILE": root / "last_ok.json",
             "CLAUDE_RETRY_FILE": root / "claude_retry.json",
+            "CLAUDE_CONFIG": root / "claude.json",
         }.items():
             patcher = patch.object(usage, name, value)
             patcher.start()
@@ -118,12 +120,22 @@ class ClaudeUsageTests(unittest.TestCase):
         self.assertEqual(usage.CLAUDE_RETRY_FILE.stat().st_mode & 0o777, 0o600)
 
     def test_success_uses_cli_and_plan_never_reads_credentials(self):
+        usage.CLAUDE_CONFIG.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "organizationType": "claude_max",
+                        "organizationRateLimitTier": "default_claude_max_5x",
+                    }
+                }
+            )
+        )
         with (
             patch.object(usage, "find_binary", return_value="mock-claude"),
             patch.object(usage, "claude_capture", return_value=PANEL) as capture,
         ):
             self.assertEqual(usage.claude_gauges()[0]["percent"], 37)
-            self.assertEqual(usage.claude_plan(), "Max")
+            self.assertEqual(usage.claude_plan(), "Max 5×")
         capture.assert_called_once_with("mock-claude")
         self.assertNotIn("retry_at", usage.claude_state())
 
