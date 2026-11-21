@@ -142,6 +142,73 @@ class LoginRequired(RuntimeError):
     """Raised when a source needs interactive re-login; old gauges must not be re-emitted."""
 
 
+def _decode_output(chunk: bytes | str | None) -> str:
+    if chunk is None:
+        return ""
+    if isinstance(chunk, bytes):
+        return chunk.decode("utf-8", errors="replace")
+    return chunk
+
+
+def _kill_process_group(process: subprocess.Popen) -> None:
+    """Terminate and reap the process group owned by a subprocess started with start_new_session."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if process.poll() is None:
+            process.terminate()
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    # Reap surviving children even if the group leader exited first.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        if process.poll() is None:
+            process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_cli(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """Run a subprocess in its own process group and kill the whole group on timeout."""
+    process = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(process)
+        try:
+            out, err = process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+            if process.stdout:
+                process.stdout.close()
+            if process.stderr:
+                process.stderr.close()
+        raise subprocess.TimeoutExpired(
+            exc.cmd,
+            exc.timeout,
+            output=_decode_output(exc.stdout) + _decode_output(out),
+            stderr=_decode_output(exc.stderr) + _decode_output(err),
+        ) from None
+    except BaseException:
+        _kill_process_group(process)
+        raise
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -601,24 +668,7 @@ def claude_capture(binary: str, timeout: float = 25) -> str:
                 pass
         os.close(master)
         if process is not None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                if process.poll() is None:
-                    process.terminate()
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-            # The probe owns this group. Reap children even if the CLI root exited first.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                if process.poll() is None:
-                    process.kill()
-            process.wait(timeout=5)
+            _kill_process_group(process)
 
 
 def claude_gauges() -> list[dict]:
@@ -705,13 +755,7 @@ def antigravity_local_ports() -> list[int]:
     lsof = find_binary("lsof")
     if not lsof:
         return []
-    r = subprocess.run(
-        [lsof, "-nP", "-iTCP", "-sTCP:LISTEN", "-Fcn"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    r = _run_cli([lsof, "-nP", "-iTCP", "-sTCP:LISTEN", "-Fcn"], timeout=10)
     ports, cmd = [], ""
     for line in r.stdout.splitlines():
         if line.startswith("c"):
@@ -771,12 +815,9 @@ def antigravity_cli_summary() -> dict:
     except OSError:
         raise RuntimeError("bez pripojenia k Google, agy sa nespúšťa")
     try:
-        r = subprocess.run(
+        r = _run_cli(
             [agy, "-p", "/usage", "--output-format", "json"],
-            capture_output=True,
-            text=True,
             timeout=ANTIGRAVITY_TIMEOUT,
-            check=False,
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"agy neodpovedalo do {ANTIGRAVITY_TIMEOUT} s")
@@ -982,14 +1023,7 @@ def grok_client_version() -> str:
     if not grok:
         return "0.0.0"
     try:
-        r = subprocess.run(
-            [grok, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
+        r = _run_cli([grok, "--version"], timeout=10)
     except (OSError, subprocess.SubprocessError, ValueError):
         return "0.0.0"
     m = re.search(r"(\d+\.\d+\.\d+)", r.stdout or "")
@@ -1043,14 +1077,7 @@ def grok_refresh_login() -> None:
     if not grok:
         raise RuntimeError("grok nie je nainštalované")
     try:
-        r = subprocess.run(
-            [grok, "models"],
-            capture_output=True,
-            text=True,
-            timeout=40,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
+        r = _run_cli([grok, "models"], timeout=40)
     except subprocess.TimeoutExpired:
         raise RuntimeError("grok models neodpovedalo do 40 s")
     if r.returncode != 0:
@@ -1401,10 +1428,8 @@ def _fetch_one(name: str) -> tuple[str, list[dict] | None, str | None, bool]:
         return name, None, _source_error(exc), False
 
 
-def _fetch(
-    names: list[str], last_ok: dict, parallel: bool
-) -> tuple[list[dict], list[str]]:
-    if parallel and len(names) > 1:
+def _fetch(names: list[str], last_ok: dict) -> tuple[list[dict], list[str]]:
+    if len(names) > 1:
         with ThreadPoolExecutor(max_workers=len(names)) as pool:
             results = list(pool.map(_fetch_one, names))
     else:
@@ -1441,13 +1466,11 @@ def _fetch(
 
 
 def collect(
-    which: list[str] | None = None, max_age: float | None = None, parallel: bool = False
+    which: list[str] | None = None, max_age: float | None = None
 ) -> tuple[list[dict], list[str]]:
     """Fresh gauges plus the same stale fallback the menubar uses. Does not notify.
 
-    The menubar calls this with no extra arguments, so it still fetches every source,
-    in order. The CLI passes max_age to reuse a recent sample and parallel to fetch
-    whatever is left at the same time.
+    Sources are fetched in parallel. The CLI passes max_age to reuse a recent sample.
     """
     names = list(SOURCE_FUNCS) if which is None else which
     try:
@@ -1473,7 +1496,7 @@ def collect(
             needed.append(name)
     errors: list[str] = []
     if needed:
-        fresh, errors = _fetch(needed, last_ok, parallel)
+        fresh, errors = _fetch(needed, last_ok)
         gauges += fresh
         try:
             write_private(LAST_OK_FILE, last_ok)
@@ -1656,7 +1679,7 @@ def cli(argv: list[str] | None = None) -> int:
             )
         keys, one = [key], True
     tty = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-    gauges, errors = collect(keys, max_age=CLI_MAX_AGE, parallel=True)
+    gauges, errors = collect(keys, max_age=CLI_MAX_AGE)
     views = source_views(gauges, errors, keys, collect_plans())
     sys.stdout.write(format_report(views, one, tty))
     return report_status(views)
