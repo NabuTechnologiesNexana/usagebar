@@ -40,18 +40,15 @@ The app is `/Applications/UsageBar.app`. If you quit it, start it again from Spo
 
 The first run creates a self-signed certificate, `UsageBar Local Signing`, in your login keychain and asks for your login password to trust it. Every later build is signed with the same certificate, so macOS does not ask for permissions again after an update.
 
-`./install.sh` also links `usagebar` into `/usr/local/bin`, which is already on the default macOS `PATH`. That directory is owned by root, so the installer asks for an admin password. It also links `~/.local/bin/usagebar` for shells that already search there.
-
 ## CLI
 
-`usagebar` prints every limit, grouped by account, least-used account first. The bar is how much of that limit is used. A sample newer than five minutes is reused, so the command does not wait when the menu bar already has the numbers. The menubar's JSON output is unchanged, and this command does not post a notification.
+`./usage.py <vendor>` prints that vendor's limits (with no argument it prints the menubar's JSON). Accounts are sorted least-used first. The bar is how much of that limit is used. A sample newer than five minutes is reused, so the command does not wait when the menu bar already has the numbers. The menubar's JSON output is unchanged, and this command does not post a notification.
 
 ```sh
-usagebar
-usagebar antigravity
-usagebar claude
-usagebar codex
-usagebar grok
+./usage.py antigravity
+./usage.py claude
+./usage.py codex
+./usage.py grok
 ```
 
 ```text
