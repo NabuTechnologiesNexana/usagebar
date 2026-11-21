@@ -103,7 +103,9 @@ if [ -e "$CLI_LINK" ] || [ -L "$CLI_LINK" ]; then
       ;;
   esac
 fi
-if [ -w /usr/local/bin ]; then
+if [ "$current" = "$DIR/usage.py" ]; then
+  :  # Already linked; skip the admin password.
+elif [ -w /usr/local/bin ]; then
   ln -sfn "$DIR/usage.py" "$CLI_LINK"
 else
   echo "Linking usagebar into /usr/local/bin (admin password)..."
